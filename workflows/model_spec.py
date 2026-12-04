@@ -326,16 +326,14 @@ deepseek_r1_galaxy_impl = ImplSpec(
     repo_url="https://github.com/tenstorrent/tt-metal",
     code_path="models/demos/deepseek_v3",
 )
-# Milestone-0 stub impl for Qwen/Qwen3.8-Flash-Next. No serving path exists yet:
-# the architecture is Qwen4ExpForConditionalGeneration / model_type qwen4_exp,
-# which appears nowhere in tt-metal, the vLLM plugin or here, so this is
-# first-of-kind bring-up. code_path is a fill-in for the Partner to point at the
-# implementation they contribute per RFP F.2.3.
+# Qwen/Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration / model_type
+# qwen4_exp). The vLLM plugin registers the architecture to
+# models.demos.qwen38_flash_next.tt.qwen38_vllm:Qwen38FlashNextForCausalLM.
 qwen4_exp_impl = ImplSpec(
     impl_id="qwen4_exp",
     impl_name="qwen4-exp",
     repo_url="https://github.com/tenstorrent/tt-metal",
-    code_path="<FILL IN>",  # [TBD — Partner] path to the contributed tt-metal impl
+    code_path="models/demos/qwen38_flash_next",
 )
 # Milestone-0 stub impl for deepseek-ai/DeepSeek-V4.1-Flash. No serving path
 # exists yet: the architecture is DeepseekV41ForCausalLM / model_type
@@ -476,6 +474,10 @@ class DeviceModelSpec:
     override_tt_config: Dict[str, str] = field(default_factory=dict)
     env_vars: Dict[str, str] = field(default_factory=dict)
     tensor_cache_timeout: float = 3600.0
+    # Timeout of one benchmark sweep point (one aiperf run). None keeps the
+    # driver default (DriverContext.per_run_timeout_s). Set it when a point at
+    # its own target takes longer than that default.
+    benchmark_run_timeout_s: Optional[float] = None
     system_requirements: Optional[SystemRequirements] = None
     known_issues: List[KnownIssue] = field(default_factory=list)
     # When set, run_evals appends max_retries=<N> to lm-eval --model_args.
@@ -581,6 +583,10 @@ class ModelSpec:
     hf_weights_repo: Optional[str] = (
         None  # HF repo to download weights from (defaults to hf_model_repo)
     )
+    # HF revision (commit sha) of hf_model_repo / hf_weights_repo; None follows
+    # the repo's main branch. Pins the weight download, the snapshot taken from
+    # an HF cache and vLLM's config / tokenizer / chat template.
+    hf_revision: Optional[str] = None
     param_count: Optional[int] = None
     min_disk_gb: Optional[int] = None
     min_ram_gb: Optional[int] = None
@@ -628,6 +634,11 @@ class ModelSpec:
         default_vllm_args = {
             "model": self.hf_model_repo,
         }
+        if self.hf_revision:
+            # --model is the repo id: without these vLLM reads the config,
+            # tokenizer and chat template of the repo's current main.
+            default_vllm_args["revision"] = self.hf_revision
+            default_vllm_args["tokenizer_revision"] = self.hf_revision
         merged_vllm_args = {
             **default_vllm_args,
             **self.device_model_spec.vllm_args,
@@ -1058,6 +1069,7 @@ class ModelSpecTemplate:
     hf_weights_repo: Optional[str] = (
         None  # HF repo to download weights from (shared across all weights)
     )
+    hf_revision: Optional[str] = None  # see ModelSpec.hf_revision
     has_builtin_warmup: bool = False
     metadata: Dict[str, Dict] = field(default_factory=dict)
 
@@ -1137,6 +1149,7 @@ class ModelSpecTemplate:
                     override_tt_config=device_model_spec.override_tt_config,
                     env_vars=device_model_spec.env_vars,
                     tensor_cache_timeout=device_model_spec.tensor_cache_timeout,
+                    benchmark_run_timeout_s=device_model_spec.benchmark_run_timeout_s,
                     system_requirements=device_model_spec.system_requirements,
                     known_issues=device_model_spec.known_issues,
                     eval_max_retries=device_model_spec.eval_max_retries,
@@ -1159,6 +1172,7 @@ class ModelSpecTemplate:
                     tt_metal_commit=getattr(self, "tt_metal_commit", None),
                     vllm_commit=getattr(self, "vllm_commit", None),
                     hf_weights_repo=self.hf_weights_repo,
+                    hf_revision=self.hf_revision,
                     # Template fields
                     env_vars=self.env_vars,
                     repacked=self.repacked,

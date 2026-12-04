@@ -278,9 +278,13 @@ M0_SWEEPS = {
     "Qwen3.8-Flash-Next": (1048576, 32, 10),
 }
 
+#: Tokens taken off the context-saturating point, so the chat template (52
+#: tokens for Qwen3.8-Flash-Next) still fits in max_context.
+CHAT_TEMPLATE_MARGIN = {"DeepSeek-V4.1-Flash": 0, "Qwen3.8-Flash-Next": 128}
 
-def _sweep_isls(max_context, n_powers):
-    return [1024 * 2**i for i in range(n_powers)] + [max_context - OSL]
+
+def _sweep_isls(max_context, n_powers, margin=0):
+    return [1024 * 2**i for i in range(n_powers)] + [max_context - OSL - margin]
 
 
 def _points(key):
@@ -295,7 +299,9 @@ def test_the_sweep_covers_both_corners_at_every_input_length(key):
         by_conc.setdefault(p.max_concurrency, []).append(p.isl)
     assert sorted(by_conc) == [1, loaded], "Appendix B.5 weights exactly two corners"
     for conc, isls in by_conc.items():
-        assert sorted(isls) == _sweep_isls(max_context, n_powers), conc
+        assert sorted(isls) == _sweep_isls(
+            max_context, n_powers, CHAT_TEMPLATE_MARGIN[key]
+        ), conc
 
 
 @pytest.mark.parametrize("key", sorted(M0_SWEEPS))
@@ -475,6 +481,56 @@ def test_each_m0_spec_grades_against_exactly_one_tier_at_full_value(weights):
         d for d in template["device_model_specs"] if d["device"] == "BLACKHOLE_GALAXY"
     )
     assert row["perf_targets_map"] == {M0_TIER: 1.0}
+
+
+#: RFP H.3 / B.4: the reference server's thinking configuration for Model A. An
+#: eval run that does not match it is not accepted on the strength of its scores.
+FLASH_NEXT_CHAT_TEMPLATE_KWARGS = {
+    "enable_thinking": True,
+    "preserve_thinking": True,
+    "reasoning_effort": "xhigh",
+}
+
+
+def test_flash_next_serves_the_gpu_reference_parsers_and_thinking():
+    """The Galaxy server must think and call tools as the GPU reference server
+    did: same reasoning / tool-call parsers (the agentic evals need tool_calls),
+    tool choice on, and thinking at the B.4 effort level."""
+    import json
+
+    import yaml
+
+    from workflows.utils import get_repo_root_path
+
+    weights = "Qwen/Qwen3.8-Flash-Next"
+    path = get_repo_root_path() / "workflows" / "model_specs" / "dev" / "llm.yaml"
+    templates = [
+        t
+        for t in yaml.safe_load(path.read_text())["templates"]
+        if t["weights"][0] == weights
+    ]
+
+    def row(device):
+        return next(
+            (t, d)
+            for t in templates
+            for d in t.get("device_model_specs") or []
+            if d["device"] == device
+        )
+
+    gpu_template, _ = row("GPU")
+    galaxy_template, galaxy_row = row("BLACKHOLE_GALAXY")
+    parsers = gpu_template["metadata"][weights]
+    assert galaxy_template["metadata"][weights] == parsers
+
+    args = galaxy_row["vllm_args"]
+    assert args["reasoning_parser"] == parsers["reasoning_parser_name"]
+    assert args["tool_call_parser"] == parsers["tool_call_parser_name"]
+    assert args["enable_auto_tool_choice"] is True
+    assert (
+        json.loads(args["default_chat_template_kwargs"])
+        == FLASH_NEXT_CHAT_TEMPLATE_KWARGS
+    )
 
 
 # --------------------------------------------------------------------------
